@@ -1,0 +1,454 @@
+#!/usr/bin/env node
+// Pure-Node stdio MCP server for agy-shepherdr.
+//
+// Exposes the `agents` and `shepherdr_control` tools, runs the Herdr Core
+// Fleet watchers in-process, and listens on a per-terminal Unix socket so
+// Antigravity lifecycle hooks (`hook.mjs`) bind conversationId/cwd and drain
+// mid-turn reports without polling.
+import { unlinkSync } from "node:fs";
+import { createServer } from "node:net";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { dispatch } from "./bridge/cli.mjs";
+import {
+	CONTROL_TOOL_NAME,
+	CONTROL_TOOL_SPEC,
+	TOOL_NAME,
+	TOOL_SPEC,
+	helpText,
+	orchestrationGuidance,
+	parseRequest,
+} from "./bridge/contract.mjs";
+import { ownTerminal } from "./bridge/core.mjs";
+import { Fleet } from "./bridge/fleet.mjs";
+import { dataDir, ipcSocketPath } from "./ipc.mjs";
+
+let bound = undefined; // { id, file, fleet, ready }
+let activeCwd = process.cwd();
+
+function sessionFile(sessionId) {
+	return join(dataDir(), "sessions", `${sessionId}.json`);
+}
+
+async function requireFleet(sessionId) {
+	const id = sessionId || `terminal-${ownTerminal() || "local"}`;
+	const file = sessionFile(id);
+	if (bound?.file !== file) {
+		const previous = bound?.fleet;
+		const fleet = new Fleet(file);
+		bound = { id, file, fleet, ready: fleet.load() };
+		previous?.stop();
+	}
+	const current = bound;
+	await current.ready;
+	return current.fleet;
+}
+
+const isQuit = (text) => /^\/quit\s*$/.test(text.trim());
+
+function deliverySummary(delivery) {
+	return {
+		target: delivery.agent.target,
+		...(delivery.record?.machine ? { machine: delivery.record.machine } : {}),
+		...(delivery.agent.name ? { name: delivery.agent.name } : {}),
+		delivery: delivery.delivery,
+		...(delivery.resumed ? { resumed: true } : {}),
+	};
+}
+
+async function deliverTo(current, request, kind) {
+	const text = request.message;
+	const child = current.child(request.target, request.machine);
+	const closed = isQuit(text)
+		? current.quitting(request.target, request.machine)
+		: undefined;
+	let delivery;
+	try {
+		delivery = await dispatch(
+			"deliver",
+			{
+				machine: child ? child.machine : request.machine,
+				target: child?.terminalId ?? request.target,
+				message: text,
+				kind,
+				...(child
+					? {
+							child: {
+								terminalId: child.terminalId,
+								name: child.name,
+								launch: child.launch,
+							},
+						}
+					: {}),
+			},
+			child ? 240_000 : 90_000,
+		);
+	} catch (error) {
+		closed?.(false);
+		throw error;
+	}
+	closed?.(delivery.closed === true);
+	if (child && delivery.resumed) current.reopened(child, delivery.agent);
+	return delivery;
+}
+
+function dispatchWork(current, delivery, task, blocking) {
+	const summary = deliverySummary(delivery);
+	if (delivery.command || !delivery.record)
+		return JSON.stringify({ ...summary, commandSubmitted: true });
+	const record = current.track(
+		{ agent: delivery.agent, record: delivery.record },
+		task,
+	);
+	if (!blocking)
+		return JSON.stringify({
+			...summary,
+			status: "working",
+			next: "Its report arrives on its own; do other work or end the turn",
+		});
+	const settled = current.waitFor(record);
+	return delivery.resumed
+		? settled.then(
+				(report) => `${report}\nReopened from its saved session for this task.`,
+			)
+		: settled;
+}
+
+async function handleAgents(rawArgs) {
+	const request = parseRequest(rawArgs);
+	const current = await requireFleet(bound?.id);
+	const { machine } = request;
+	switch (request.action) {
+		case "help":
+			if (request.commands)
+				return JSON.stringify(
+					await dispatch("commands", { machine, target: request.target }),
+				);
+			return helpText(await dispatch("profiles"));
+		case "list": {
+			const { agents, unavailable } = await dispatch("list", {
+				machine,
+				query: request.query,
+				status: request.status,
+			});
+			return JSON.stringify({
+				agents: agents.map(({ terminal, ...agent }) => ({
+					...agent,
+					...(current.isWatched(terminal, agent.machine)
+						? { watched: true }
+						: {}),
+				})),
+				...(unavailable ? { unavailable } : {}),
+			});
+		}
+		case "spawn": {
+			const delivery = await dispatch(
+				"spawn",
+				{ ...request, fallbackCwd: activeCwd },
+				240_000,
+			);
+			current.own(delivery);
+			const blocking = delivery.profileBlocking ?? request.blocking ?? false;
+			return dispatchWork(current, delivery, request.message, blocking);
+		}
+		case "assign": {
+			const delivery = await deliverTo(current, request, "task");
+			return dispatchWork(
+				current,
+				delivery,
+				request.message,
+				request.blocking ?? false,
+			);
+		}
+		case "answer": {
+			const askId = request.ask_id;
+			const end = current.beginAnswer(request.target, machine, askId);
+			try {
+				const answered = await dispatch(
+					"answer",
+					{
+						machine,
+						target: request.target,
+						ask_id: askId,
+						answers: request.answers,
+					},
+					150_000,
+				);
+				const result = {
+					target: answered.agent.target,
+					ask_id: askId,
+					status: answered.status,
+				};
+				if (!answered.record)
+					return JSON.stringify({ ...result, input_sent: false });
+				current.track(
+					{ agent: answered.agent, record: answered.record },
+					undefined,
+					true,
+				);
+				return JSON.stringify(result);
+			} finally {
+				end();
+			}
+		}
+		case "send": {
+			const delivery = await deliverTo(current, request, "message");
+			if (delivery.command)
+				return JSON.stringify({
+					...deliverySummary(delivery),
+					commandSubmitted: true,
+				});
+			if (current.isWatched(delivery.agent.terminal, delivery.machine))
+				return JSON.stringify(deliverySummary(delivery));
+			return JSON.stringify({
+				...deliverySummary(delivery),
+				untracked: true,
+				next: "Nothing watches this agent, so nothing reports on this send; use assign for work whose result you need",
+			});
+		}
+		case "read":
+			return JSON.stringify(
+				await dispatch("read", {
+					machine,
+					target: request.target,
+					source: request.source,
+					lines: request.lines,
+				}),
+			);
+		case "watch": {
+			const record = current.track(
+				await dispatch("watch", { machine, target: request.target }),
+			);
+			return JSON.stringify({
+				target: record.paneId,
+				...(record.name ? { name: record.name } : {}),
+				watching: true,
+			});
+		}
+		case "unwatch": {
+			const record = current.find(request.target, machine);
+			if (!record)
+				throw new Error(
+					`${request.target} is not watched; list shows watched agents`,
+				);
+			current.untrack(record);
+			return JSON.stringify({ target: record.paneId, watching: false });
+		}
+	}
+}
+
+async function handleControl(rawArgs) {
+	const command = rawArgs?.command;
+	const current = await requireFleet(bound?.id);
+	if (command === "orchestrate" || command === "normal") {
+		const enabled = command === "orchestrate";
+		const { profiles } = await dispatch("profiles");
+		const guidance = orchestrationGuidance(
+			enabled,
+			profiles.some((profile) => profile.name === "general"),
+		);
+		current.orchestrate(enabled, guidance);
+		return `Orchestration ${enabled ? "on" : "off"}.\n${guidance}`;
+	}
+	if (command === "close-idle") return current.closeIdle();
+	if (command === "status") return current.inspect(await dispatch("machines"));
+	throw new Error(
+		"command must be one of: status, orchestrate, normal, close-idle",
+	);
+}
+
+/** Handles lifecycle events sent by hook.mjs over the per-terminal IPC socket. */
+async function handleHookEvent(payload) {
+	if (typeof payload?.cwd === "string" && payload.cwd.trim())
+		activeCwd = payload.cwd.trim();
+	const conversationId =
+		typeof payload?.conversationId === "string" && payload.conversationId.trim()
+			? payload.conversationId.trim()
+			: undefined;
+	const current = await requireFleet(conversationId ?? bound?.id);
+	const event = payload?.hookEventName;
+
+	if (event === "SessionStart") {
+		const briefing = current.briefing();
+		return briefing.length
+			? {
+					injectSteps: briefing.map((text) => ({
+						systemMessage: { systemMessage: text },
+					})),
+				}
+			: {};
+	}
+	if (event === "PreInvocation") {
+		const queued = current.turnStarted();
+		return queued.length
+			? {
+					injectSteps: queued.map((text) => ({
+						systemMessage: { systemMessage: text },
+					})),
+				}
+			: {};
+	}
+	if (event === "PostInvocation") {
+		const queued = current.drain();
+		return queued.length
+			? {
+					injectSteps: queued.map((text) => ({
+						systemMessage: { systemMessage: text },
+					})),
+					terminationBehavior: "force_continue",
+				}
+			: {};
+	}
+	if (event === "Stop") {
+		const queued = current.turnEnded();
+		if (queued.length)
+			return {
+				decision: "continue",
+				reason: queued.join("\n\n"),
+			};
+		return {};
+	}
+	return {};
+}
+
+// Start IPC server for hook.mjs if inside a Herdr Core terminal.
+const socketPath = ipcSocketPath();
+let ipcServer;
+if (socketPath) {
+	try {
+		unlinkSync(socketPath);
+	} catch {}
+	ipcServer = createServer((socket) => {
+		let data = "";
+		socket.setEncoding("utf8");
+		socket.on("data", (chunk) => {
+			data += chunk;
+			const nl = data.indexOf("\n");
+			if (nl < 0) return;
+			const line = data.slice(0, nl);
+			void (async () => {
+				try {
+					const reply = await handleHookEvent(JSON.parse(line));
+					socket.end(`${JSON.stringify(reply)}\n`);
+				} catch (error) {
+					process.stderr.write(
+						`agy-shepherdr hook error: ${error.message}\n`,
+					);
+					socket.end("{}\n");
+				}
+			})();
+		});
+		socket.on("error", () => {});
+	});
+	ipcServer.on("error", (error) => {
+		process.stderr.write(`agy-shepherdr IPC error: ${error.message}\n`);
+	});
+	ipcServer.listen(socketPath);
+}
+
+// Stdio MCP JSON-RPC 2.0 server.
+const writeRpc = (message) =>
+	process.stdout.write(`${JSON.stringify(message)}\n`);
+
+async function handleRpc(message) {
+	const { id, method, params } = message;
+	// Notifications have no id and expect no reply.
+	if (id === undefined) return;
+	try {
+		switch (method) {
+			case "initialize":
+				return writeRpc({
+					jsonrpc: "2.0",
+					id,
+					result: {
+						protocolVersion:
+							typeof params?.protocolVersion === "string"
+								? params.protocolVersion
+								: "2024-11-05",
+						capabilities: { tools: {} },
+						serverInfo: { name: "shepherdr", version: "0.1.0" },
+					},
+				});
+			case "ping":
+				return writeRpc({ jsonrpc: "2.0", id, result: {} });
+			case "tools/list":
+				return writeRpc({
+					jsonrpc: "2.0",
+					id,
+					result: { tools: [TOOL_SPEC, CONTROL_TOOL_SPEC] },
+				});
+			case "tools/call": {
+				const name = params?.name;
+				const args = params?.arguments ?? {};
+				try {
+					let text;
+					if (name === TOOL_NAME) text = await handleAgents(args);
+					else if (name === CONTROL_TOOL_NAME)
+						text = await handleControl(args);
+					else throw new Error(`unknown tool ${name}`);
+					return writeRpc({
+						jsonrpc: "2.0",
+						id,
+						result: { content: [{ type: "text", text }] },
+					});
+				} catch (error) {
+					return writeRpc({
+						jsonrpc: "2.0",
+						id,
+						result: {
+							isError: true,
+							content: [
+								{
+									type: "text",
+									text: error instanceof Error ? error.message : String(error),
+								},
+							],
+						},
+					});
+				}
+			}
+			default:
+				return writeRpc({
+					jsonrpc: "2.0",
+					id,
+					error: { code: -32601, message: `Method not found: ${method}` },
+				});
+		}
+	} catch (error) {
+		return writeRpc({
+			jsonrpc: "2.0",
+			id,
+			error: {
+				code: -32603,
+				message: error instanceof Error ? error.message : String(error),
+			},
+		});
+	}
+}
+
+function shutdown() {
+	bound?.fleet.stop();
+	ipcServer?.close();
+	if (socketPath) {
+		try {
+			unlinkSync(socketPath);
+		} catch {}
+	}
+	process.exit(0);
+}
+
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, shutdown);
+
+const lines = createInterface({ input: process.stdin });
+lines.on("line", (line) => {
+	const trimmed = line.trim();
+	if (!trimmed) return;
+	let parsed;
+	try {
+		parsed = JSON.parse(trimmed);
+	} catch {
+		return;
+	}
+	void handleRpc(parsed);
+});
+lines.on("close", shutdown);

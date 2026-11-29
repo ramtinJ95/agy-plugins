@@ -1,0 +1,10 @@
+{
+	"description": "Read-only discovery",
+	"model": "claude-opus-5-5",
+	"other_models": ["claude-fable-5-2"],
+	"effort": "high",
+	"permission_mode": "auto",
+	"prompt": "prompt.md",
+	"accepts": [],
+	"claude_args": []
+}
