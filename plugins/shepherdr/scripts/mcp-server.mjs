@@ -243,10 +243,10 @@ async function handleControl(rawArgs) {
 	if (command === "orchestrate" || command === "normal") {
 		const enabled = command === "orchestrate";
 		const { profiles } = await dispatch("profiles");
-		const guidance = orchestrationGuidance(
-			enabled,
-			profiles.some((profile) => profile.name === "general"),
-		);
+		const defaultGeneral =
+			profiles.find((profile) => profile.name === "claude-general")?.name ??
+			profiles.find((profile) => profile.name === "general")?.name;
+		const guidance = orchestrationGuidance(enabled, defaultGeneral);
 		current.orchestrate(enabled, guidance);
 		return `Orchestration ${enabled ? "on" : "off"}.\n${guidance}`;
 	}
@@ -366,7 +366,7 @@ async function handleRpc(message) {
 								? params.protocolVersion
 								: "2024-11-05",
 						capabilities: { tools: {} },
-						serverInfo: { name: "shepherdr", version: "0.1.0" },
+						serverInfo: { name: "shepherdr", version: "0.1.1" },
 					},
 				});
 			case "ping":

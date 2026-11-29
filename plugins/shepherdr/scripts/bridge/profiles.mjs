@@ -41,10 +41,10 @@ async function profilesSources() {
 			? { agent: "claude", directory: claudeShepherdr, source: claudeShepherdr }
 			: { agent: "claude", directory: bundled("claude-profiles"), source: "bundled" };
 	return [
+		claudeSource,
 		(await isDirectory(pi))
 			? { agent: "pi", directory: pi, source: "pi-shepherdr" }
 			: { agent: "pi", directory: bundled("profiles"), source: "bundled" },
-		claudeSource,
 	];
 }
 

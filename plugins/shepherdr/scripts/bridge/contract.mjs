@@ -57,7 +57,7 @@ const REQUIRED = {
 export const TOOL_SPEC = {
 	name: TOOL_NAME,
 	description:
-		"Spawn, delegate to and monitor Pi and Claude Code agents running in Herdr Core terminals. assign gives an agent a task and reports its result; send only delivers input and starts no watch. Call with {} first for profiles and rules.",
+		"Spawn, delegate to and monitor Claude Code (default: claude-* on claude-opus-5-5) and Pi agents running in Herdr Core terminals. assign gives an agent a task and reports its result; send only delivers input and starts no watch. Call with {} first for profiles and rules.",
 	inputSchema: {
 		type: "object",
 		additionalProperties: false,
@@ -165,12 +165,12 @@ export function parseRequest(input) {
 	return { ...request, action };
 }
 
-export function orchestrationGuidance(enabled, general) {
+export function orchestrationGuidance(enabled, defaultGeneral) {
 	const ownership = "Own a scope or delegate it; don't do both.";
 	if (!enabled)
 		return `Work normally. Delegate only when useful or requested. ${ownership}`;
-	const guidance = general
-		? "Orchestrate general agents with separate scopes. Integrate their results, validate the combined outcome and report it. Work directly only when asked or for routine local tasks."
+	const guidance = defaultGeneral
+		? `Orchestrate ${defaultGeneral} agents with separate scopes. Integrate their results, validate the combined outcome and report it. Work directly only when asked or for routine local tasks.`
 		: "Orchestrate agents with separate scopes. Integrate their results, validate the combined outcome and report it. Work directly only when asked or for routine local tasks.";
 	return `${guidance} ${ownership}`;
 }
@@ -197,6 +197,7 @@ export function helpText(profiles) {
 			unwatch: '{action:"unwatch", target}',
 		},
 		rules: [
+			"Default to Claude Code profiles (claude-general, claude-explorer, claude-reviewer on claude-opus-5-5) when spawning workers; use Pi profiles (general, explorer, reviewer) only when the user explicitly asks for Pi or a Pi-only capability",
 			"spawn and assign return once the task is delivered, and its result arrives as an agent_report message. blocking:true waits for the result in the call instead; a profile blocking setting overrides spawn. Blocking calls made together wait together",
 			"Reports of completion, questions and blockage arrive on their own, for delegated work and watched agents: do other work or end the turn; never poll or sleep for them",
 			"A profile runs on its model. Pass spawn model, one of that profile's other_models, only when the user explicitly asks for that model for the worker; never choose it yourself",
