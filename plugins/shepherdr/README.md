@@ -35,5 +35,5 @@ The plugin's stdio MCP server keeps Herdr Core `events.subscribe` and transcript
 
 ## Profiles
 
-- **Pi profiles**: uses `~/.pi/agent/shepherdr/profiles/` when present, else bundled `general`, `explorer`, `reviewer`.
-- **Claude Code profiles**: uses `$XDG_CONFIG_HOME/agy-shepherdr/profiles/` or `$XDG_CONFIG_HOME/claude-shepherdr/profiles/` when present, else bundled `claude-general`, `claude-explorer`, `claude-reviewer`.
+- **Claude Code profiles (default, Claude Opus 5.5)**: uses `$XDG_CONFIG_HOME/agy-shepherdr/profiles/` or `$XDG_CONFIG_HOME/claude-shepherdr/profiles/` when present, else bundled `claude-general`, `claude-explorer`, `claude-reviewer` (`claude-opus-5-5`, high effort, auto mode).
+- **Pi profiles**: uses `~/.pi/agent/shepherdr/profiles/` when present, else bundled `general`, `explorer`, `reviewer` (used when explicitly requested).
