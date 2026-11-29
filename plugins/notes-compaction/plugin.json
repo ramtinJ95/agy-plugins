@@ -1,0 +1,16 @@
+{
+	"$schema": "https://antigravity.google/schemas/v1/plugin.json",
+	"name": "notes-compaction",
+	"displayName": "Notes Compaction",
+	"version": "0.1.0",
+	"description": "Autonomous recovery notes with pre-compaction checkpoint nudges, Stop-hook enforcement, and automatic post-compaction note re-injection",
+	"author": {
+		"name": "ramtinJ95",
+		"url": "https://github.com/ramtinJ95"
+	},
+	"repository": "https://github.com/ramtinJ95/agy-plugins",
+	"suggestedPrompts": [
+		"Save a concise checkpoint of our current task before compaction",
+		"Review the checkpoint notes saved for this session"
+	]
+}
