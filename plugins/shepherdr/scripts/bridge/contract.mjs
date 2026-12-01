@@ -111,14 +111,14 @@ export const TOOL_SPEC = {
 export const CONTROL_TOOL_SPEC = {
 	name: CONTROL_TOOL_NAME,
 	description:
-		"Run /shepherdr control commands: inspect watched agents and machines (status), switch orchestration mode (orchestrate|normal), or close idle spawned workers (close-idle).",
+		"Run /shepherdr control commands: inspect watched agents and machines (status), switch orchestration mode (orchestrate|normal), close idle spawned workers (close-idle), or print statusLine setup instructions (statusline).",
 	inputSchema: {
 		type: "object",
 		additionalProperties: false,
 		properties: {
 			command: {
 				type: "string",
-				enum: ["status", "orchestrate", "normal", "close-idle"],
+				enum: ["status", "orchestrate", "normal", "close-idle", "statusline"],
 				description: "Control action to execute",
 			},
 		},

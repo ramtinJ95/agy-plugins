@@ -2,18 +2,20 @@
 name: shepherdr
 description: >-
   Inspect watched Herdr Core agents and machines, restart monitoring, switch
-  orchestration mode (/shepherdr orchestrate or /shepherdr normal), or close
-  idle spawned workers (/shepherdr close-idle).
+  orchestration mode (/shepherdr orchestrate or /shepherdr normal), close idle
+  spawned workers (/shepherdr close-idle), or print statusLine setup
+  instructions (/shepherdr statusline).
 ---
 
 # Shepherdr Control
 
-When the user invokes `/shepherdr` (with optional arguments `orchestrate`, `normal`, or `close-idle`), call the `shepherdr_control` MCP tool immediately with the matching `command`:
+When the user invokes `/shepherdr` (with optional arguments `orchestrate`, `normal`, `close-idle`, or `statusline`), call the `shepherdr_control` MCP tool immediately with the matching `command`:
 
 - `/shepherdr` (no arguments) -> `shepherdr_control({ command: "status" })`
 - `/shepherdr orchestrate` -> `shepherdr_control({ command: "orchestrate" })`
 - `/shepherdr normal` -> `shepherdr_control({ command: "normal" })`
 - `/shepherdr close-idle` -> `shepherdr_control({ command: "close-idle" })`
+- `/shepherdr statusline` -> `shepherdr_control({ command: "statusline" })`
 
 Relay the tool's output concisely to the user without adding extra tool calls.
 

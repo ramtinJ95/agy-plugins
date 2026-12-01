@@ -20,12 +20,28 @@ Requires:
 
 ### Tools (MCP)
 - **`agents`**: `help` (`{}`), `list`, `spawn`, `assign`, `send`, `answer` (Pi Ask), `read`, `watch`, `unwatch`, `{ commands: true, target }`.
-- **`shepherdr_control`**: backs the `/shepherdr` skill (`status`, `orchestrate`, `normal`, `close-idle`).
+- **`shepherdr_control`**: backs the `/shepherdr` skill (`status`, `orchestrate`, `normal`, `close-idle`, `statusline`).
 
 ### Slash command
 - `/shepherdr` — list watched agents, Core machines, and orchestration mode (and restart stopped monitoring)
 - `/shepherdr orchestrate` / `/shepherdr normal` — toggle orchestration guidance
 - `/shepherdr close-idle` — close idle workers spawned by this session
+- `/shepherdr statusline` — print the `statusLine` setup snippet and live preview for this installation
+
+### Status line indicator
+To show watched workers and orchestration mode below the default `agy` CLI status bar, add `statusLine` to `~/.gemini/antigravity-cli/settings.json` (or run `/shepherdr statusline` to get the exact installed script path):
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "~/.gemini/config/plugins/shepherdr/scripts/statusline.mjs",
+    "stack_with_default": true
+  }
+}
+```
+
+The script queries this terminal's live MCP server over its local Unix socket and outputs nothing when no workers are watched and orchestration mode is off. Pass `--plain` (no ANSI) or `--json` when composing it into an existing status line script.
 
 ## How background push works
 

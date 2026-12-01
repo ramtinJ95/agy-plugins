@@ -10,11 +10,15 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dispatch } from "./cli.mjs";
-import { getAgent, ownTerminal, request } from "./core.mjs";
+import { getAgent, ownTerminal, request, subscribe } from "./core.mjs";
 
 const BRIDGE_DIR = dirname(fileURLToPath(import.meta.url));
 const WATCH_SCRIPT = join(BRIDGE_DIR, "watch.mjs");
 const LONGEST_CALL_MS = 590_000;
+const STALE_BUSY_MS = 4_000;
+const UNKNOWN_STATUS_GRACE_MS = 2_500;
+const IDLE_RETRY_INITIAL_MS = 500;
+const IDLE_RETRY_MAX_MS = 5_000;
 
 const machineKey = (machine) => machine ?? "local";
 const keyOf = ({ machine, terminalId }) =>
@@ -87,6 +91,31 @@ export function reportText(report) {
 	return `<agent_report target="${attribute(record.paneId)}"${machine}${name} status="${status}">\n${text}\n</agent_report>`;
 }
 
+export function summarizeSnapshot(
+	state,
+	{ leases = new Set(), outbox = 0, watcherErrors = 0 } = {},
+) {
+	const rawWatches = Array.isArray(state?.watches) ? state.watches : [];
+	const watches = rawWatches.map((record) => ({
+		target: record.paneId,
+		...(record.name ? { name: record.name } : {}),
+		...(record.machine
+			? { machine: record.machineName ?? record.machine }
+			: {}),
+		status: record.status ?? "unknown",
+		...(record.task ? { hasTask: true } : {}),
+		...(record.reportedAskId ? { hasQuestion: true } : {}),
+		...(record.blockedReported ? { blocked: true } : {}),
+		...(leases.has(keyOf(record)) ? { waiting: true } : {}),
+	}));
+	return {
+		watches,
+		orchestration: Boolean(state?.orchestration?.enabled),
+		outbox,
+		watcherErrors,
+	};
+}
+
 function spawnWatcher(machine, records, onLine, onExit) {
 	const child = spawn(process.execPath, [WATCH_SCRIPT], {
 		stdio: ["pipe", "pipe", "pipe"],
@@ -141,8 +170,19 @@ function spawnWatcher(machine, records, onLine, onExit) {
 }
 
 export class Fleet {
-	constructor(stateFile) {
+	constructor(stateFile, io = {}) {
 		this.stateFile = stateFile;
+		this.io = {
+			getAgent,
+			ownTerminal,
+			request,
+			subscribe,
+			staleBusyMs: STALE_BUSY_MS,
+			unknownStatusGraceMs: UNKNOWN_STATUS_GRACE_MS,
+			retryInitialMs: IDLE_RETRY_INITIAL_MS,
+			retryMaxMs: IDLE_RETRY_MAX_MS,
+			...io,
+		};
 		this.records = new Map();
 		this.children = [];
 		this.closing = new Set();
@@ -151,10 +191,19 @@ export class Fleet {
 		this.checking = new Map();
 		this.watchers = new Map();
 		this.outbox = [];
+		this.outboxSince = 0;
 		this.busy = false;
+		this.busySince = 0;
+		this.busyEpoch = 0;
 		this.loaded = false;
 		this.orchestration = undefined;
 		this.flushingIdle = false;
+		this.idleDirty = false;
+		this.idleRetryTimer = undefined;
+		this.idleRetryDelay = this.io.retryInitialMs;
+		this.idleWatch = undefined;
+		this.idleSubscribing = false;
+		this.stopped = false;
 	}
 
 	async load() {
@@ -178,12 +227,47 @@ export class Fleet {
 	}
 
 	stop() {
+		this.stopped = true;
+		this.stopIdleDelivery();
 		for (const watcher of this.watchers.values()) watcher.stop?.();
 		this.watchers.clear();
 		this.loaded = false;
 		this.records.clear();
 		this.children = [];
 		this.outbox = [];
+		this.outboxSince = 0;
+	}
+
+	adoptFallback(previous) {
+		if (!previous) return;
+		let dirty = false;
+		for (const [key, record] of previous.records) {
+			if (!this.records.has(key)) {
+				this.records.set(key, record);
+				dirty = true;
+			}
+		}
+		for (const child of previous.children) {
+			if (!this.children.some((existing) => keyOf(existing) === keyOf(child))) {
+				this.children.push(child);
+				dirty = true;
+			}
+		}
+		if (!this.orchestration && previous.orchestration) {
+			this.orchestration = previous.orchestration;
+			dirty = true;
+		}
+		if (previous.busy && !this.busy) {
+			this.busy = true;
+			this.busySince = previous.busySince || Date.now();
+		}
+		if (previous.outbox.length) {
+			if (!this.outbox.length)
+				this.outboxSince = previous.outboxSince || Date.now();
+			this.outbox.push(...previous.outbox);
+		}
+		if (dirty) this.changed();
+		if (this.outbox.length) this.ensureIdleDelivery();
 	}
 
 	find(target, machine) {
@@ -315,6 +399,24 @@ export class Fleet {
 		return this.records.has(keyOf({ machine, terminalId }));
 	}
 
+	summary() {
+		let watcherErrors = 0;
+		for (const watcher of this.watchers.values()) {
+			if (watcher.error) watcherErrors += 1;
+		}
+		return summarizeSnapshot(
+			{
+				watches: [...this.records.values()],
+				orchestration: this.orchestration,
+			},
+			{
+				leases: this.leases,
+				outbox: this.outbox.length,
+				watcherErrors,
+			},
+		);
+	}
+
 	track({ agent, record: delivered }, task, answered = false) {
 		const existing = this.records.get(keyOf(delivered));
 		const scope = existing?.scope ?? existing?.task ?? task;
@@ -359,19 +461,31 @@ export class Fleet {
 
 	turnStarted() {
 		this.busy = true;
+		this.busySince = Date.now();
+		this.busyEpoch += 1;
 		return this.drain();
 	}
 
 	drain() {
+		if (this.busy) this.busySince = Date.now();
 		const queued = this.outbox;
 		this.outbox = [];
+		this.outboxSince = 0;
+		this.stopIdleDelivery();
 		return queued;
 	}
 
-	turnEnded() {
-		const queued = this.drain();
-		if (queued.length) return queued;
+	turnEnded({ canContinue = true } = {}) {
+		this.busyEpoch += 1;
+		if (canContinue && this.outbox.length) {
+			const queued = this.drain();
+			this.busy = true;
+			this.busySince = Date.now();
+			return queued;
+		}
 		this.busy = false;
+		this.busySince = 0;
+		if (this.outbox.length) this.ensureIdleDelivery();
 		return [];
 	}
 
@@ -637,36 +751,187 @@ export class Fleet {
 	report(report) {
 		if (!report) return;
 		const text = reportText(report);
+		if (!this.outbox.length) this.outboxSince = Date.now();
 		this.outbox.push(text);
-		if (!this.busy) void this.flushIdle();
+		this.ensureIdleDelivery();
+	}
+
+	stopIdleDelivery() {
+		this.idleDirty = false;
+		if (this.idleRetryTimer) {
+			clearTimeout(this.idleRetryTimer);
+			this.idleRetryTimer = undefined;
+		}
+		this.idleRetryDelay = this.io.retryInitialMs;
+		if (this.idleWatch) {
+			this.idleWatch.close();
+			this.idleWatch = undefined;
+		}
+	}
+
+	scheduleIdleRetry(delayMs) {
+		if (this.stopped || !this.outbox.length) return;
+		const wait =
+			typeof delayMs === "number"
+				? Math.max(50, delayMs)
+				: this.idleRetryDelay;
+		if (typeof delayMs !== "number") {
+			this.idleRetryDelay = Math.min(
+				this.idleRetryDelay * 2,
+				this.io.retryMaxMs,
+			);
+		}
+		if (this.idleRetryTimer) clearTimeout(this.idleRetryTimer);
+		this.idleRetryTimer = setTimeout(() => {
+			this.idleRetryTimer = undefined;
+			if (!this.stopped && this.outbox.length) void this.flushIdle();
+		}, wait);
+		this.idleRetryTimer.unref?.();
+	}
+
+	ensureIdleWatch() {
+		if (this.stopped || this.idleWatch || this.idleSubscribing) return;
+		const terminal = this.io.ownTerminal();
+		if (!terminal) return;
+		this.idleSubscribing = true;
+		void this.io
+			.subscribe(
+				{ terminal },
+				() => {
+					if (!this.stopped && this.outbox.length) void this.flushIdle();
+				},
+				() => {
+					this.idleWatch = undefined;
+					if (!this.stopped && this.outbox.length)
+						this.scheduleIdleRetry(this.io.retryInitialMs);
+				},
+			)
+			.then((subscription) => {
+				this.idleSubscribing = false;
+				if (this.stopped || !this.outbox.length) {
+					subscription.close();
+					return;
+				}
+				this.idleWatch = subscription;
+				void this.flushIdle();
+			})
+			.catch(() => {
+				this.idleSubscribing = false;
+				if (!this.stopped && this.outbox.length) this.scheduleIdleRetry();
+			});
+	}
+
+	ensureIdleDelivery() {
+		if (this.stopped || !this.outbox.length) {
+			this.stopIdleDelivery();
+			return;
+		}
+		if (!this.io.ownTerminal()) return;
+		this.ensureIdleWatch();
+		void this.flushIdle();
 	}
 
 	async flushIdle() {
-		if (this.flushingIdle || this.busy || !this.outbox.length) return;
-		const terminal = ownTerminal();
+		if (this.stopped || !this.outbox.length) return;
+		if (this.flushingIdle) {
+			this.idleDirty = true;
+			return;
+		}
+		const terminal = this.io.ownTerminal();
 		if (!terminal) return;
 		this.flushingIdle = true;
+		this.idleDirty = false;
+		if (this.idleRetryTimer) {
+			clearTimeout(this.idleRetryTimer);
+			this.idleRetryTimer = undefined;
+		}
 		try {
-			const self = await getAgent(terminal);
-			if (!self.live || !["idle", "done"].includes(self.agent_status)) return;
+			const self = await this.io.getAgent(terminal);
+			if (this.stopped || !this.outbox.length) return;
+			if (!self.live) {
+				this.stopIdleDelivery();
+				return;
+			}
+			const isIdle =
+				self.agent_status === "idle" || self.agent_status === "done";
+			const isUnknown = self.agent_status === "unknown";
+
+			if (this.busy) {
+				if (isIdle) {
+					const elapsed = Date.now() - this.busySince;
+					if (elapsed < this.io.staleBusyMs) {
+						this.scheduleIdleRetry(this.io.staleBusyMs - elapsed + 50);
+						return;
+					}
+					this.busy = false;
+					this.busySince = 0;
+				} else {
+					this.scheduleIdleRetry(this.io.retryMaxMs);
+					return;
+				}
+			}
+
+			if (!isIdle) {
+				if (isUnknown) {
+					const waited = Date.now() - (this.outboxSince || Date.now());
+					if (waited < this.io.unknownStatusGraceMs) {
+						this.scheduleIdleRetry(
+							this.io.unknownStatusGraceMs - waited + 50,
+						);
+						return;
+					}
+				} else {
+					this.scheduleIdleRetry();
+					return;
+				}
+			}
+
 			if (this.busy || !this.outbox.length) return;
-			const batch = this.outbox.splice(0, this.outbox.length).join("\n\n");
+			const batchItems = this.outbox.splice(0, this.outbox.length);
+			const savedOutboxSince = this.outboxSince;
+			this.outboxSince = 0;
+			const batch = batchItems.join("\n\n");
+			const epoch = this.busyEpoch;
+			this.busy = true;
+			this.busySince = Date.now();
+			this.idleRetryDelay = this.io.retryInitialMs;
 			try {
-				this.busy = true;
-				await request("terminal.send", { terminal, text: batch }, 65_000);
+				await this.io.request(
+					"terminal.send",
+					{ terminal, text: batch },
+					65_000,
+				);
 			} catch (error) {
-				this.busy = false;
-				this.outbox.unshift(batch);
+				if (this.busyEpoch === epoch) {
+					this.busy = false;
+					this.busySince = 0;
+				}
+				this.outbox.unshift(...batchItems);
+				this.outboxSince = savedOutboxSince || Date.now();
 				process.stderr.write(
 					`agy-shepherdr: could not push idle report to ${terminal}: ${error.message}\n`,
 				);
+				this.scheduleIdleRetry();
 			}
 		} catch (error) {
 			process.stderr.write(
 				`agy-shepherdr: could not inspect own terminal ${terminal}: ${error.message}\n`,
 			);
+			this.scheduleIdleRetry();
 		} finally {
 			this.flushingIdle = false;
+			if (!this.stopped && this.outbox.length) {
+				if (this.idleDirty) {
+					this.idleDirty = false;
+					void this.flushIdle();
+				} else if (!this.idleRetryTimer) {
+					this.scheduleIdleRetry(
+						this.busy ? this.io.staleBusyMs + 50 : this.io.retryInitialMs,
+					);
+				}
+			} else {
+				this.stopIdleDelivery();
+			}
 		}
 	}
 }

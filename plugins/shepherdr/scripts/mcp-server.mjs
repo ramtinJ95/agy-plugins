@@ -6,9 +6,11 @@
 // Antigravity lifecycle hooks (`hook.mjs`) bind conversationId/cwd and drain
 // mid-turn reports without polling.
 import { unlinkSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { dispatch } from "./bridge/cli.mjs";
 import {
 	CONTROL_TOOL_NAME,
@@ -20,8 +22,9 @@ import {
 	parseRequest,
 } from "./bridge/contract.mjs";
 import { ownTerminal } from "./bridge/core.mjs";
-import { Fleet } from "./bridge/fleet.mjs";
+import { Fleet, summarizeSnapshot } from "./bridge/fleet.mjs";
 import { dataDir, ipcSocketPath } from "./ipc.mjs";
+import { EMPTY_SUMMARY, formatStatusLine } from "./statusline.mjs";
 
 let bound = undefined; // { id, file, fleet, ready }
 let activeCwd = process.cwd();
@@ -34,10 +37,18 @@ async function requireFleet(sessionId) {
 	const id = sessionId || `terminal-${ownTerminal() || "local"}`;
 	const file = sessionFile(id);
 	if (bound?.file !== file) {
-		const previous = bound?.fleet;
+		const previous = bound;
+		const migrating = Boolean(
+			previous?.id.startsWith("terminal-") && !id.startsWith("terminal-"),
+		);
 		const fleet = new Fleet(file);
-		bound = { id, file, fleet, ready: fleet.load() };
-		previous?.stop();
+		const ready = (async () => {
+			if (migrating) await previous.ready;
+			await fleet.load();
+			if (migrating) fleet.adoptFallback(previous.fleet);
+			previous?.fleet.stop();
+		})();
+		bound = { id, file, fleet, ready };
 	}
 	const current = bound;
 	await current.ready;
@@ -252,9 +263,67 @@ async function handleControl(rawArgs) {
 	}
 	if (command === "close-idle") return current.closeIdle();
 	if (command === "status") return current.inspect(await dispatch("machines"));
+	if (command === "statusline") {
+		const scriptPath = fileURLToPath(
+			new URL("./statusline.mjs", import.meta.url),
+		);
+		const preview = formatStatusLine(current.summary(), { color: false });
+		const snippet = JSON.stringify(
+			{
+				statusLine: {
+					type: "command",
+					command: scriptPath,
+					stack_with_default: true,
+				},
+			},
+			null,
+			2,
+		);
+		return [
+			"Add this to ~/.gemini/antigravity-cli/settings.json to show watched workers below the default agy status bar:",
+			"```json",
+			snippet,
+			"```",
+			`Or set via /statusline ${scriptPath} (set stack_with_default: true to keep the default line).`,
+			"To compose into an existing statusLine script, pass --plain (no ANSI) or --json.",
+			preview
+				? `Current indicator: ${preview}`
+				: "Current indicator: (hidden — no active watches or orchestration)",
+		].join("\n");
+	}
 	throw new Error(
-		"command must be one of: status, orchestrate, normal, close-idle",
+		"command must be one of: status, orchestrate, normal, close-idle, statusline",
 	);
+}
+
+/** Handles read-only statusLine queries from statusline.mjs over IPC. */
+async function handleStatuslineQuery(payload) {
+	const rawId = payload?.conversationId;
+	const hasField = typeof rawId === "string";
+	const conversationId = hasField ? rawId.trim() : "";
+
+	if (!conversationId) {
+		if (!bound) return EMPTY_SUMMARY;
+		if (!hasField || bound.id.startsWith("terminal-")) {
+			await bound.ready;
+			return bound.fleet.summary();
+		}
+		return EMPTY_SUMMARY;
+	}
+
+	if (bound?.id === conversationId) {
+		await bound.ready;
+		return bound.fleet.summary();
+	}
+
+	try {
+		const state = JSON.parse(
+			await readFile(sessionFile(conversationId), "utf8"),
+		);
+		return summarizeSnapshot(state);
+	} catch {
+		return EMPTY_SUMMARY;
+	}
 }
 
 /** Handles lifecycle events sent by hook.mjs over the per-terminal IPC socket. */
@@ -300,7 +369,10 @@ async function handleHookEvent(payload) {
 			: {};
 	}
 	if (event === "Stop") {
-		const queued = current.turnEnded();
+		const canContinue =
+			!payload?.terminationReason ||
+			payload.terminationReason === "NO_TOOL_CALL";
+		const queued = current.turnEnded({ canContinue });
 		if (queued.length)
 			return {
 				decision: "continue",
@@ -328,7 +400,11 @@ if (socketPath) {
 			const line = data.slice(0, nl);
 			void (async () => {
 				try {
-					const reply = await handleHookEvent(JSON.parse(line));
+					const parsed = JSON.parse(line);
+					const reply =
+						parsed?.type === "statusline"
+							? await handleStatuslineQuery(parsed)
+							: await handleHookEvent(parsed);
 					socket.end(`${JSON.stringify(reply)}\n`);
 				} catch (error) {
 					process.stderr.write(
@@ -366,7 +442,7 @@ async function handleRpc(message) {
 								? params.protocolVersion
 								: "2024-11-05",
 						capabilities: { tools: {} },
-						serverInfo: { name: "shepherdr", version: "0.1.1" },
+						serverInfo: { name: "shepherdr", version: "0.1.3" },
 					},
 				});
 			case "ping":
