@@ -11,14 +11,45 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dispatch } from "./cli.mjs";
 import { getAgent, ownTerminal, request, subscribe } from "./core.mjs";
+import { diagLog } from "../log.mjs";
 
 const BRIDGE_DIR = dirname(fileURLToPath(import.meta.url));
 const WATCH_SCRIPT = join(BRIDGE_DIR, "watch.mjs");
-const LONGEST_CALL_MS = 590_000;
+// Stay safely below Antigravity's 3-minute MCP tool timeout; if a blocking
+// worker is still running at this mark, release the lease and let background
+// watches deliver its <agent_report> automatically.
+const BLOCKING_WAIT_MS = 150_000;
 const STALE_BUSY_MS = 4_000;
 const UNKNOWN_STATUS_GRACE_MS = 2_500;
+const WORKING_IDLE_GRACE_MS = 2_500;
 const IDLE_RETRY_INITIAL_MS = 500;
 const IDLE_RETRY_MAX_MS = 5_000;
+const ABORTED = Symbol("aborted");
+
+function raceAbort(promise, signal) {
+	if (!signal) return promise;
+	if (signal.aborted) {
+		promise.catch(() => {});
+		return Promise.resolve(ABORTED);
+	}
+	return new Promise((resolve, reject) => {
+		const onAbort = () => {
+			promise.catch(() => {});
+			resolve(ABORTED);
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
 
 const machineKey = (machine) => machine ?? "local";
 const keyOf = ({ machine, terminalId }) =>
@@ -173,12 +204,16 @@ export class Fleet {
 	constructor(stateFile, io = {}) {
 		this.stateFile = stateFile;
 		this.io = {
+			dispatch,
 			getAgent,
 			ownTerminal,
 			request,
 			subscribe,
+			log: diagLog,
+			blockingWaitMs: BLOCKING_WAIT_MS,
 			staleBusyMs: STALE_BUSY_MS,
 			unknownStatusGraceMs: UNKNOWN_STATUS_GRACE_MS,
+			workingIdleGraceMs: WORKING_IDLE_GRACE_MS,
 			retryInitialMs: IDLE_RETRY_INITIAL_MS,
 			retryMaxMs: IDLE_RETRY_MAX_MS,
 			...io,
@@ -194,6 +229,7 @@ export class Fleet {
 		this.outboxSince = 0;
 		this.busy = false;
 		this.busySince = 0;
+		this.idleConfirmedAt = 0;
 		this.busyEpoch = 0;
 		this.loaded = false;
 		this.orchestration = undefined;
@@ -203,6 +239,7 @@ export class Fleet {
 		this.idleRetryDelay = this.io.retryInitialMs;
 		this.idleWatch = undefined;
 		this.idleSubscribing = false;
+		this.lastIdleError = undefined;
 		this.stopped = false;
 	}
 
@@ -260,6 +297,9 @@ export class Fleet {
 		if (previous.busy && !this.busy) {
 			this.busy = true;
 			this.busySince = previous.busySince || Date.now();
+			this.idleConfirmedAt = 0;
+		} else if (!this.busy && previous.idleConfirmedAt && !this.idleConfirmedAt) {
+			this.idleConfirmedAt = previous.idleConfirmedAt;
 		}
 		if (previous.outbox.length) {
 			if (!this.outbox.length)
@@ -462,6 +502,7 @@ export class Fleet {
 	turnStarted() {
 		this.busy = true;
 		this.busySince = Date.now();
+		this.idleConfirmedAt = 0;
 		this.busyEpoch += 1;
 		return this.drain();
 	}
@@ -471,6 +512,7 @@ export class Fleet {
 		const queued = this.outbox;
 		this.outbox = [];
 		this.outboxSince = 0;
+		this.lastIdleError = undefined;
 		this.stopIdleDelivery();
 		return queued;
 	}
@@ -481,21 +523,52 @@ export class Fleet {
 			const queued = this.drain();
 			this.busy = true;
 			this.busySince = Date.now();
+			this.idleConfirmedAt = 0;
 			return queued;
 		}
 		this.busy = false;
 		this.busySince = 0;
+		this.idleConfirmedAt = Date.now();
 		if (this.outbox.length) this.ensureIdleDelivery();
 		return [];
 	}
 
-	async waitFor(record) {
-		const release = this.lease(keyOf(record));
+	async waitFor(record, { timeoutMs = this.io.blockingWaitMs, signal } = {}) {
+		const key = keyOf(record);
+		const release = this.lease(key);
+		const deadline = Date.now() + Math.max(100, timeoutMs);
 		try {
 			for (;;) {
-				const result = await dispatch("wait", { record }, LONGEST_CALL_MS);
+				if (signal?.aborted) {
+					this.io.log?.("wait.cancelled", { target: record.paneId });
+					return { cancelled: true };
+				}
+				const remaining = deadline - Date.now();
+				if (remaining <= 0) {
+					this.io.log?.("wait.timeout", { target: record.paneId, timeoutMs });
+					return { timedOut: true };
+				}
+				const startedAt = Date.now();
+				const result = await raceAbort(
+					this.io.dispatch("wait", { record }, remaining),
+					signal,
+				);
+				if (result === ABORTED || signal?.aborted) {
+					this.io.log?.("wait.cancelled", { target: record.paneId });
+					return { cancelled: true };
+				}
+				if (result.state === "working" || result.state === "idle") {
+					if (
+						Date.now() >= deadline ||
+						(remaining <= 3_500 && Date.now() - startedAt < 250)
+					) {
+						this.io.log?.("wait.timeout", { target: record.paneId, timeoutMs });
+						return { timedOut: true };
+					}
+					continue;
+				}
 				const report = this.settle(record, result, true);
-				if (report) return reportText(report);
+				if (report) return { report: reportText(report) };
 			}
 		} finally {
 			release();
@@ -525,7 +598,15 @@ export class Fleet {
 			(machine) => `Machine ${machine.name} (${machine.id}): ${machine.state}`,
 		);
 		const mode = `Orchestration: ${this.orchestration?.enabled ? "on" : "off"}`;
-		return [...problems, ...lines, ...machineLines, mode].join("\n");
+		const delivery =
+			this.outbox.length || this.lastIdleError
+				? [
+						`Pending reports: ${this.outbox.length}${this.lastIdleError ? ` (last idle push error: ${this.lastIdleError})` : ""}`,
+					]
+				: [];
+		return [...problems, ...lines, ...machineLines, mode, ...delivery].join(
+			"\n",
+		);
 	}
 
 	briefing() {
@@ -669,7 +750,7 @@ export class Fleet {
 					this.checking.set(key, false);
 					const record = this.records.get(key);
 					if (!record || this.leases.has(key)) break;
-					const result = await dispatch("check", { record }, 90_000);
+					const result = await this.io.dispatch("check", { record }, 90_000);
 					if (this.leases.has(key) || this.records.get(key) !== record)
 						continue;
 					this.report(this.settle(record, result, false));
@@ -753,6 +834,14 @@ export class Fleet {
 		const text = reportText(report);
 		if (!this.outbox.length) this.outboxSince = Date.now();
 		this.outbox.push(text);
+		this.io.log?.("report.queued", {
+			target: report.record?.paneId,
+			name: report.record?.name,
+			status: report.status,
+			outbox: this.outbox.length,
+			busy: this.busy,
+			idleConfirmed: this.idleConfirmedAt > 0,
+		});
 		this.ensureIdleDelivery();
 	}
 
@@ -849,12 +938,26 @@ export class Fleet {
 			const self = await this.io.getAgent(terminal);
 			if (this.stopped || !this.outbox.length) return;
 			if (!self.live) {
+				this.io.log?.("idle.stop", { terminal, reason: "terminal_not_live" });
 				this.stopIdleDelivery();
 				return;
 			}
 			const isIdle =
 				self.agent_status === "idle" || self.agent_status === "done";
 			const isUnknown = self.agent_status === "unknown";
+			const isWorking = self.agent_status === "working";
+			const isBlocked = self.agent_status === "blocked";
+
+			if (isBlocked) {
+				this.io.log?.("idle.wait", {
+					terminal,
+					status: self.agent_status,
+					busy: this.busy,
+					outbox: this.outbox.length,
+				});
+				this.scheduleIdleRetry();
+				return;
+			}
 
 			if (this.busy) {
 				if (isIdle) {
@@ -863,6 +966,7 @@ export class Fleet {
 						this.scheduleIdleRetry(this.io.staleBusyMs - elapsed + 50);
 						return;
 					}
+					this.io.log?.("idle.heal_busy", { terminal, elapsed });
 					this.busy = false;
 					this.busySince = 0;
 				} else {
@@ -880,7 +984,34 @@ export class Fleet {
 						);
 						return;
 					}
+				} else if (isWorking && this.idleConfirmedAt > 0) {
+					// Root conversation's Stop hook confirmed its turn ended, yet Core
+					// still reports `working` (e.g. a background subagent or task is
+					// running, or OSC 7501 missed a `done` transition). Wait a short
+					// grace period so any immediate reactive PreInvocation can drain via
+					// hooks first, then push to the open `>` prompt via terminal.send.
+					const since = Math.max(
+						this.idleConfirmedAt,
+						this.outboxSince || this.idleConfirmedAt,
+					);
+					const waited = Date.now() - since;
+					if (waited < this.io.workingIdleGraceMs) {
+						this.scheduleIdleRetry(this.io.workingIdleGraceMs - waited + 50);
+						return;
+					}
+					this.io.log?.("idle.working_override", {
+						terminal,
+						waited,
+						outbox: this.outbox.length,
+					});
 				} else {
+					this.io.log?.("idle.wait", {
+						terminal,
+						status: self.agent_status,
+						busy: this.busy,
+						idleConfirmed: this.idleConfirmedAt > 0,
+						outbox: this.outbox.length,
+					});
 					this.scheduleIdleRetry();
 					return;
 				}
@@ -889,31 +1020,55 @@ export class Fleet {
 			if (this.busy || !this.outbox.length) return;
 			const batchItems = this.outbox.splice(0, this.outbox.length);
 			const savedOutboxSince = this.outboxSince;
+			const savedIdleConfirmedAt = this.idleConfirmedAt;
 			this.outboxSince = 0;
 			const batch = batchItems.join("\n\n");
 			const epoch = this.busyEpoch;
 			this.busy = true;
 			this.busySince = Date.now();
+			this.idleConfirmedAt = 0;
 			this.idleRetryDelay = this.io.retryInitialMs;
 			try {
-				await this.io.request(
+				const sent = await this.io.request(
 					"terminal.send",
 					{ terminal, text: batch },
 					65_000,
 				);
+				this.lastIdleError = undefined;
+				this.io.log?.("idle.sent", {
+					terminal,
+					items: batchItems.length,
+					bytes: Buffer.byteLength(batch),
+					selfStatus: self.agent_status,
+					started: sent?.started ?? null,
+					turn: sent?.turn ?? null,
+				});
 			} catch (error) {
 				if (this.busyEpoch === epoch) {
 					this.busy = false;
 					this.busySince = 0;
+					this.idleConfirmedAt = savedIdleConfirmedAt;
 				}
 				this.outbox.unshift(...batchItems);
 				this.outboxSince = savedOutboxSince || Date.now();
+				this.lastIdleError = error.message;
+				this.io.log?.("idle.send_error", {
+					terminal,
+					error: error.message,
+					kind: error.kind,
+					items: batchItems.length,
+				});
 				process.stderr.write(
 					`agy-shepherdr: could not push idle report to ${terminal}: ${error.message}\n`,
 				);
 				this.scheduleIdleRetry();
 			}
 		} catch (error) {
+			this.lastIdleError = error.message;
+			this.io.log?.("idle.inspect_error", {
+				terminal,
+				error: error.message,
+			});
 			process.stderr.write(
 				`agy-shepherdr: could not inspect own terminal ${terminal}: ${error.message}\n`,
 			);
