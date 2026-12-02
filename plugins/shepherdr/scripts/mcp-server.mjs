@@ -5,12 +5,12 @@
 // Fleet watchers in-process, and listens on a per-terminal Unix socket so
 // Antigravity lifecycle hooks (`hook.mjs`) bind conversationId/cwd and drain
 // mid-turn reports without polling.
-import { unlinkSync } from "node:fs";
+import { realpathSync, unlinkSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dispatch } from "./bridge/cli.mjs";
 import {
 	CONTROL_TOOL_NAME,
@@ -24,13 +24,37 @@ import {
 import { ownTerminal } from "./bridge/core.mjs";
 import { Fleet, summarizeSnapshot } from "./bridge/fleet.mjs";
 import { dataDir, ipcSocketPath } from "./ipc.mjs";
+import { diagLog } from "./log.mjs";
 import { EMPTY_SUMMARY, formatStatusLine } from "./statusline.mjs";
 
 let bound = undefined; // { id, file, fleet, ready }
 let activeCwd = process.cwd();
+const inFlight = new Map(); // requestId -> AbortController
 
 function sessionFile(sessionId) {
 	return join(dataDir(), "sessions", `${sessionId}.json`);
+}
+
+export function isSubagentHook(payload, currentBoundId = bound?.id) {
+	const conversationId =
+		typeof payload?.conversationId === "string"
+			? payload.conversationId.trim()
+			: "";
+	const rootConversationId =
+		typeof payload?.rootConversationId === "string"
+			? payload.rootConversationId.trim()
+			: "";
+	if (conversationId && rootConversationId)
+		return conversationId !== rootConversationId;
+	if (
+		currentBoundId &&
+		!currentBoundId.startsWith("terminal-") &&
+		conversationId &&
+		conversationId !== currentBoundId &&
+		payload?.lastUserInput === ""
+	)
+		return true;
+	return false;
 }
 
 async function requireFleet(sessionId) {
@@ -41,12 +65,20 @@ async function requireFleet(sessionId) {
 		const migrating = Boolean(
 			previous?.id.startsWith("terminal-") && !id.startsWith("terminal-"),
 		);
+		diagLog("fleet.bind", {
+			from: previous?.id ?? null,
+			to: id,
+			migrating,
+		});
+		if (!migrating) previous?.fleet.stop();
 		const fleet = new Fleet(file);
 		const ready = (async () => {
 			if (migrating) await previous.ready;
 			await fleet.load();
-			if (migrating) fleet.adoptFallback(previous.fleet);
-			previous?.fleet.stop();
+			if (migrating) {
+				fleet.adoptFallback(previous.fleet);
+				previous.fleet.stop();
+			}
 		})();
 		bound = { id, file, fleet, ready };
 	}
@@ -103,7 +135,7 @@ async function deliverTo(current, request, kind) {
 	return delivery;
 }
 
-function dispatchWork(current, delivery, task, blocking) {
+async function dispatchWork(current, delivery, task, blocking, signal) {
 	const summary = deliverySummary(delivery);
 	if (delivery.command || !delivery.record)
 		return JSON.stringify({ ...summary, commandSubmitted: true });
@@ -117,15 +149,21 @@ function dispatchWork(current, delivery, task, blocking) {
 			status: "working",
 			next: "Its report arrives on its own; do other work or end the turn",
 		});
-	const settled = current.waitFor(record);
+	const outcome = await current.waitFor(record, { signal });
+	if (outcome.cancelled) return undefined;
+	if (outcome.timedOut)
+		return JSON.stringify({
+			...summary,
+			status: "working",
+			timedOut: true,
+			next: "Still working; switched to background watch so this tool call does not time out. Its report arrives on its own; do other work or end the turn",
+		});
 	return delivery.resumed
-		? settled.then(
-				(report) => `${report}\nReopened from its saved session for this task.`,
-			)
-		: settled;
+		? `${outcome.report}\nReopened from its saved session for this task.`
+		: outcome.report;
 }
 
-async function handleAgents(rawArgs) {
+async function handleAgents(rawArgs, signal) {
 	const request = parseRequest(rawArgs);
 	const current = await requireFleet(bound?.id);
 	const { machine } = request;
@@ -160,7 +198,7 @@ async function handleAgents(rawArgs) {
 			);
 			current.own(delivery);
 			const blocking = delivery.profileBlocking ?? request.blocking ?? false;
-			return dispatchWork(current, delivery, request.message, blocking);
+			return dispatchWork(current, delivery, request.message, blocking, signal);
 		}
 		case "assign": {
 			const delivery = await deliverTo(current, request, "task");
@@ -169,6 +207,7 @@ async function handleAgents(rawArgs) {
 				delivery,
 				request.message,
 				request.blocking ?? false,
+				signal,
 			);
 		}
 		case "answer": {
@@ -297,7 +336,7 @@ async function handleControl(rawArgs) {
 }
 
 /** Handles read-only statusLine queries from statusline.mjs over IPC. */
-async function handleStatuslineQuery(payload) {
+export async function handleStatuslineQuery(payload) {
 	const rawId = payload?.conversationId;
 	const hasField = typeof rawId === "string";
 	const conversationId = hasField ? rawId.trim() : "";
@@ -320,6 +359,18 @@ async function handleStatuslineQuery(payload) {
 		const state = JSON.parse(
 			await readFile(sessionFile(conversationId), "utf8"),
 		);
+		// When agy resumes an existing conversation (`agy --conversation=...`),
+		// SessionStart does not fire and no hook runs until the user types.
+		// Lazily bind the restored root conversation if nothing is bound yet
+		// and it has saved watches, so background watchers resume immediately.
+		if (
+			!bound &&
+			Array.isArray(state?.watches) &&
+			state.watches.length > 0
+		) {
+			const fleet = await requireFleet(conversationId);
+			return fleet.summary();
+		}
 		return summarizeSnapshot(state);
 	} catch {
 		return EMPTY_SUMMARY;
@@ -327,7 +378,15 @@ async function handleStatuslineQuery(payload) {
 }
 
 /** Handles lifecycle events sent by hook.mjs over the per-terminal IPC socket. */
-async function handleHookEvent(payload) {
+export async function handleHookEvent(payload) {
+	if (isSubagentHook(payload, bound?.id)) {
+		diagLog("hook.subagent_ignored", {
+			event: payload?.hookEventName,
+			conversationId: payload?.conversationId,
+			rootConversationId: payload?.rootConversationId,
+		});
+		return {};
+	}
 	if (typeof payload?.cwd === "string" && payload.cwd.trim())
 		activeCwd = payload.cwd.trim();
 	const conversationId =
@@ -339,6 +398,10 @@ async function handleHookEvent(payload) {
 
 	if (event === "SessionStart") {
 		const briefing = current.briefing();
+		diagLog("hook.session_start", {
+			conversationId: bound?.id,
+			briefing: briefing.length,
+		});
 		return briefing.length
 			? {
 					injectSteps: briefing.map((text) => ({
@@ -349,6 +412,12 @@ async function handleHookEvent(payload) {
 	}
 	if (event === "PreInvocation") {
 		const queued = current.turnStarted();
+		if (queued.length) {
+			diagLog("hook.pre_invocation.drained", {
+				conversationId: bound?.id,
+				drained: queued.length,
+			});
+		}
 		return queued.length
 			? {
 					injectSteps: queued.map((text) => ({
@@ -359,6 +428,12 @@ async function handleHookEvent(payload) {
 	}
 	if (event === "PostInvocation") {
 		const queued = current.drain();
+		if (queued.length) {
+			diagLog("hook.post_invocation.drained", {
+				conversationId: bound?.id,
+				drained: queued.length,
+			});
+		}
 		return queued.length
 			? {
 					injectSteps: queued.map((text) => ({
@@ -373,6 +448,13 @@ async function handleHookEvent(payload) {
 			!payload?.terminationReason ||
 			payload.terminationReason === "NO_TOOL_CALL";
 		const queued = current.turnEnded({ canContinue });
+		diagLog("hook.stop", {
+			conversationId: bound?.id,
+			terminationReason: payload?.terminationReason ?? null,
+			fullyIdle: payload?.fullyIdle ?? null,
+			continued: queued.length > 0,
+			outbox: current.outbox.length,
+		});
 		if (queued.length)
 			return {
 				decision: "continue",
@@ -383,45 +465,6 @@ async function handleHookEvent(payload) {
 	return {};
 }
 
-// Start IPC server for hook.mjs if inside a Herdr Core terminal.
-const socketPath = ipcSocketPath();
-let ipcServer;
-if (socketPath) {
-	try {
-		unlinkSync(socketPath);
-	} catch {}
-	ipcServer = createServer((socket) => {
-		let data = "";
-		socket.setEncoding("utf8");
-		socket.on("data", (chunk) => {
-			data += chunk;
-			const nl = data.indexOf("\n");
-			if (nl < 0) return;
-			const line = data.slice(0, nl);
-			void (async () => {
-				try {
-					const parsed = JSON.parse(line);
-					const reply =
-						parsed?.type === "statusline"
-							? await handleStatuslineQuery(parsed)
-							: await handleHookEvent(parsed);
-					socket.end(`${JSON.stringify(reply)}\n`);
-				} catch (error) {
-					process.stderr.write(
-						`agy-shepherdr hook error: ${error.message}\n`,
-					);
-					socket.end("{}\n");
-				}
-			})();
-		});
-		socket.on("error", () => {});
-	});
-	ipcServer.on("error", (error) => {
-		process.stderr.write(`agy-shepherdr IPC error: ${error.message}\n`);
-	});
-	ipcServer.listen(socketPath);
-}
-
 // Stdio MCP JSON-RPC 2.0 server.
 const writeRpc = (message) =>
 	process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -429,7 +472,22 @@ const writeRpc = (message) =>
 async function handleRpc(message) {
 	const { id, method, params } = message;
 	// Notifications have no id and expect no reply.
-	if (id === undefined) return;
+	if (id === undefined) {
+		if (method === "notifications/cancelled") {
+			const targetId = params?.requestId;
+			if (targetId !== undefined && targetId !== null) {
+				const controller = inFlight.get(String(targetId));
+				if (controller) {
+					diagLog("rpc.cancelled", {
+						requestId: targetId,
+						reason: params?.reason ?? null,
+					});
+					controller.abort();
+				}
+			}
+		}
+		return;
+	}
 	try {
 		switch (method) {
 			case "initialize":
@@ -442,7 +500,7 @@ async function handleRpc(message) {
 								? params.protocolVersion
 								: "2024-11-05",
 						capabilities: { tools: {} },
-						serverInfo: { name: "shepherdr", version: "0.1.3" },
+						serverInfo: { name: "shepherdr", version: "0.1.4" },
 					},
 				});
 			case "ping":
@@ -456,18 +514,24 @@ async function handleRpc(message) {
 			case "tools/call": {
 				const name = params?.name;
 				const args = params?.arguments ?? {};
+				const key = String(id);
+				const controller = new AbortController();
+				inFlight.set(key, controller);
 				try {
 					let text;
-					if (name === TOOL_NAME) text = await handleAgents(args);
+					if (name === TOOL_NAME)
+						text = await handleAgents(args, controller.signal);
 					else if (name === CONTROL_TOOL_NAME)
 						text = await handleControl(args);
 					else throw new Error(`unknown tool ${name}`);
+					if (controller.signal.aborted) return;
 					return writeRpc({
 						jsonrpc: "2.0",
 						id,
 						result: { content: [{ type: "text", text }] },
 					});
 				} catch (error) {
+					if (controller.signal.aborted) return;
 					return writeRpc({
 						jsonrpc: "2.0",
 						id,
@@ -481,6 +545,8 @@ async function handleRpc(message) {
 							],
 						},
 					});
+				} finally {
+					inFlight.delete(key);
 				}
 			}
 			default:
@@ -502,29 +568,94 @@ async function handleRpc(message) {
 	}
 }
 
-function shutdown() {
+export function _resetForTests() {
 	bound?.fleet.stop();
-	ipcServer?.close();
+	bound = undefined;
+	inFlight.clear();
+}
+
+export function _getBoundForTests() {
+	return bound;
+}
+
+function startServer() {
+	const socketPath = ipcSocketPath();
+	let ipcServer;
 	if (socketPath) {
 		try {
 			unlinkSync(socketPath);
 		} catch {}
+		ipcServer = createServer((socket) => {
+			let data = "";
+			socket.setEncoding("utf8");
+			socket.on("data", (chunk) => {
+				data += chunk;
+				const nl = data.indexOf("\n");
+				if (nl < 0) return;
+				const line = data.slice(0, nl);
+				void (async () => {
+					try {
+						const parsed = JSON.parse(line);
+						const reply =
+							parsed?.type === "statusline"
+								? await handleStatuslineQuery(parsed)
+								: await handleHookEvent(parsed);
+						socket.end(`${JSON.stringify(reply)}\n`);
+					} catch (error) {
+						diagLog("ipc.error", { error: error.message });
+						process.stderr.write(
+							`agy-shepherdr hook error: ${error.message}\n`,
+						);
+						socket.end("{}\n");
+					}
+				})();
+			});
+			socket.on("error", () => {});
+		});
+		ipcServer.on("error", (error) => {
+			diagLog("ipc.server_error", { error: error.message });
+			process.stderr.write(`agy-shepherdr IPC error: ${error.message}\n`);
+		});
+		ipcServer.listen(socketPath);
 	}
-	process.exit(0);
+
+	function shutdown() {
+		for (const controller of inFlight.values()) controller.abort();
+		inFlight.clear();
+		bound?.fleet.stop();
+		ipcServer?.close();
+		if (socketPath) {
+			try {
+				unlinkSync(socketPath);
+			} catch {}
+		}
+		process.exit(0);
+	}
+
+	for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, shutdown);
+
+	const lines = createInterface({ input: process.stdin });
+	lines.on("line", (line) => {
+		const trimmed = line.trim();
+		if (!trimmed) return;
+		let parsed;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			return;
+		}
+		void handleRpc(parsed);
+	});
+	lines.on("close", shutdown);
 }
 
-for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, shutdown);
-
-const lines = createInterface({ input: process.stdin });
-lines.on("line", (line) => {
-	const trimmed = line.trim();
-	if (!trimmed) return;
-	let parsed;
+function isEntryPoint() {
+	if (!process.argv[1]) return false;
 	try {
-		parsed = JSON.parse(trimmed);
+		return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
 	} catch {
-		return;
+		return import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 	}
-	void handleRpc(parsed);
-});
-lines.on("close", shutdown);
+}
+
+if (isEntryPoint()) startServer();
