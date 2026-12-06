@@ -18,7 +18,7 @@ Requires:
 
 Everything runs autonomously via always-on rules and lifecycle hooks — no MCP server and no manual slash commands required:
 
-- **Static guidance (`rules/AGENTS.md`)**: Teaches the agent to keep one concise, authoritative Markdown note per task/topic inside the conversation's notes directory (`<artifactDirectoryPath>/notes/`) using native `read_file`/`write_file`/`edit_file` (without `ArtifactMetadata`), updating recovery state near the end of substantive turns.
+- **Static guidance (`rules/AGENTS.md`)**: Teaches the agent to keep one concise, authoritative Markdown note per task/topic inside the conversation's notes directory (`<artifactDirectoryPath>/scratch/notes/`) using native `read_file`/`write_file`/`edit_file` (without `ArtifactMetadata`), updating recovery state near the end of substantive turns.
 - **Session pointer (`SessionStart` / first `PreInvocation`)**: Announces the conversation's notes directory once per session so normal turns stay prompt-cache warm.
 - **Pre-compaction nudges (`PreInvocation`)**: Reads `input_tokens + cache_read_tokens` from `transcript.jsonl` plus an estimate of tool output since the last model response, and injects one-shot `<context_window_reminder>` steps at **80%** and **90%** of the compaction budget.
 - **Urgent checkpoint backstop (`Stop`)**: Watches note writes via `PostToolUse` (and file timestamps in the notes directory). If a turn crosses **90%** and finishes without a fresh note saved since the urgent warning, `Stop` asks the agent to save its checkpoint once before ending the turn (never loops on `continuationActive`, errors, or cancellations).
@@ -46,7 +46,7 @@ When neither variable is set, the reminder budget defaults to `200k` tokens.
 
 ## Storage
 
-- **Notes**: Stored inside each conversation's native `<artifactDirectoryPath>/notes/` directory (`~/.gemini/antigravity-cli/brain/<conversationId>/notes/` in CLI). Writable inside the terminal sandbox, isolated per conversation (and per subagent), and cleaned up alongside conversations.
+- **Notes**: Stored inside each conversation's native `<artifactDirectoryPath>/scratch/notes/` directory (`~/.gemini/antigravity-cli/brain/<conversationId>/scratch/notes/` in CLI). Using `scratch/` keeps internal recovery notes out of Antigravity's artifact-review / OSC 7501 `"Approve plan"` status detection while remaining writable inside the terminal sandbox, isolated per conversation (and per subagent), and cleaned up alongside conversations.
 - **Hook state**: Stored per conversation under `$PLUGIN_DATA/sessions/<conversationId>.json` (or `$XDG_DATA_HOME/agy-notes-compaction/sessions/`).
 
 ## Differences from Pi / Claude Code
